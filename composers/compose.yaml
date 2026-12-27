@@ -1,0 +1,175 @@
+networks:
+  open_dlh_ntework:
+    name: open_dlh_ntework
+    driver: bridge
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_IMAGE_TAG}
+    container_name: keycloak
+    command:
+      - start-dev
+      - --db=dev-mem
+      - --health-enabled=true
+      - --hostname=http://keycloak.localhost:${KEYCLOAK_PORT}
+      - --hostname-backchannel-dynamic=true
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_HTTP_PORT: "${KEYCLOAK_PORT}"
+      KC_HEALTH_ENABLED: "true"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep -q '200'; } 0<>/dev/tcp/localhost/9000"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    ports:
+      - "${KEYCLOAK_PORT}:${KEYCLOAK_PORT}"
+    networks:
+      open_dlh_ntework:
+        aliases:
+          - keycloak.localhost
+          - keycloak.open_dlh_ntework.local
+
+  opa:
+    image: docker.io/openpolicyagent/opa:${OPA_IMAGE_TAG}
+    container_name: opa
+    command: run --server --addr 0.0.0.0:8510 /policies
+    volumes:
+      - ../opa/policies:/policies:ro,Z
+    ports:
+      - "${OPA_PORT}:8510"
+    networks:
+      open_dlh_ntework:
+        aliases:
+          - opa.open_dlh_ntework.local
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:${RUSTFS_IMAGE_TAG}
+    container_name: rustfs
+    command:
+      - /data
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ROOT_USER}
+      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD}
+      RUSTFS_ADDRESS: ":8530"
+      RUSTFS_CONSOLE_ADDRESS: ":8531"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_BROWSER_REDIRECT_URL: http://localhost:${RUSTFS_CONSOLE_PORT}
+    volumes:
+      - ./data/rustfs:/data:U,Z
+    ports:
+      - "${RUSTFS_PORT}:8530"
+      - "${RUSTFS_CONSOLE_PORT}:8531"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8530/health/ready >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      open_dlh_ntework:
+        aliases:
+          - rustfs.open_dlh_ntework.local
+
+  rustfs-init:
+    image: docker.io/amazon/aws-cli:${AWS_CLI_IMAGE_TAG}
+    container_name: rustfs-init
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_ROOT_PASSWORD}
+      AWS_REGION: ${AWS_REGION}
+      AWS_EC2_METADATA_DISABLED: "true"
+      POLARIS_S3_BUCKET: ${POLARIS_S3_BUCKET}
+    entrypoint:
+      - /bin/sh
+      - -c
+    command:
+      - |
+        for attempt in $(seq 1 30); do
+          aws --endpoint-url http://rustfs:8530 s3api head-bucket --bucket $$POLARIS_S3_BUCKET && exit 0
+          aws --endpoint-url http://rustfs:8530 s3api create-bucket --bucket $$POLARIS_S3_BUCKET && exit 0
+          sleep 2
+        done
+        exit 1
+    networks:
+      - open_dlh_ntework
+
+  rustfs-iam-init:
+    image: docker.io/alpine/curl:${ALPINE_CURL_IMAGE_TAG}
+    container_name: rustfs-iam-init
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      RUSTFS_URL: http://rustfs:8530
+      RUSTFS_ROOT_ACCESS_KEY: ${RUSTFS_ROOT_USER}
+      RUSTFS_ROOT_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD}
+      POLARIS_BUCKET: ${POLARIS_S3_BUCKET}
+      RUSTFS_REGION: ${AWS_REGION}
+      POLARIS_IAM_ACCESS_KEY: ${POLARIS_RUSTFS_ACCESS_KEY}
+      POLARIS_IAM_SECRET_KEY: ${POLARIS_RUSTFS_SECRET_KEY}
+    volumes:
+      - ./rustfs/init_rustfs_iam.sh:/init/init_rustfs_iam.sh:ro,Z
+    entrypoint:
+      - /bin/sh
+      - /init/init_rustfs_iam.sh
+    networks:
+      - open_dlh_ntework
+
+  polaris:
+    image: docker.io/apache/polaris:${POLARIS_IMAGE_TAG}
+    container_name: polaris
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      opa:
+        condition: service_started
+      rustfs:
+        condition: service_healthy
+      rustfs-init:
+        condition: service_completed_successfully
+      rustfs-iam-init:
+        condition: service_completed_successfully
+    environment:
+      # Bootstrap credentials are kept as an environment override; the rest of
+      # Polaris configuration is supplied by environment variables because
+      # podman-compose does not mount the Compose configs: entry reliably.
+      POLARIS_BOOTSTRAP_CREDENTIALS: ${POLARIS_REALM},${POLARIS_BOOTSTRAP_USER},${POLARIS_BOOTSTRAP_PASSWORD}
+      POLARIS_PERSISTENCE_TYPE: in-memory
+      POLARIS_PERSISTENCE_AUTO_BOOTSTRAP_TYPES: in-memory
+      AWS_ACCESS_KEY_ID: ${POLARIS_RUSTFS_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${POLARIS_RUSTFS_SECRET_KEY}
+      AWS_REGION: ${AWS_REGION}
+      AWS_ENDPOINT_URL_S3: http://rustfs:8530
+      AWS_EC2_METADATA_DISABLED: "true"
+      polaris.authentication.type: external
+      polaris.authentication.credential-mode: external
+      quarkus.oidc.tenant-enabled: "true"
+      quarkus.oidc.auth-server-url: http://keycloak.localhost:${KEYCLOAK_PORT}/realms/master
+      quarkus.oidc.client-id: admin-cli
+      quarkus.oidc.roles.role-claim-path: azp
+      polaris.oidc.principal-mapper.name-claim-path: azp
+      polaris.authorization.type: opa
+      polaris.authorization.opa.policy-uri: http://opa:8510/v1/data/polaris/authz
+      polaris.authorization.opa.auth.type: none
+      polaris.features."ALLOW_INSECURE_STORAGE_TYPES": "true"
+      polaris.features."SUPPORTED_CATALOG_STORAGE_TYPES": '["S3"]'
+      polaris.features."DROP_WITH_PURGE_ENABLED": "true"
+      polaris.readiness.ignore-severe-issues: "true"
+      quarkus.http.port: "8520"
+      quarkus.management.port: "8521"
+      polaris.realm-context.realms: ${POLARIS_REALM}
+      polaris.realm-context.require-header: "true"
+    ports:
+      - "${POLARIS_PORT}:8520"
+      - "${POLARIS_MANAGEMENT_PORT}:8521"
+    networks:
+      open_dlh_ntework:
+        aliases:
+          - polaris.open_dlh_ntework.local
