@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# LOCAL STORAGE
+composers/data/**/*
+!composers/data
+!composers/data/**/.gitkeep
