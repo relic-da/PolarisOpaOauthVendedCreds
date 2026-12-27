@@ -7,7 +7,7 @@ A small local stack showing how Keycloak (OAuth/OIDC), Apache Polaris (Iceberg R
 - **Keycloak** – default dev configuration (`start-dev`, in-memory DB) with a single root admin user `keycloak_admin`. No extra realm/client setup; everything uses the built-in `admin-cli` client.
 - **Rustfs** – root user for admin operations, a `polaris_storage` IAM user, and the `myproject` bucket. The `polaris_storage` user's policy grants access only to that bucket plus `sts:AssumeRole`, which is what lets Polaris vend temporary credentials to clients. See [init_rustfs_iam.sh](/home/anand/VSCodeRepos/PolarisOpaOauthVendedCreds/composers/rustfs/init_rustfs_iam.sh) for the exact policy.
 - **Polaris** – authenticates via Keycloak (OAuth) and calls Rustfs as the `polaris_storage` user. Because the `keycloak_admin` token has no user-specific claims, Polaris maps the `azp` claim (value `admin-cli`) to both the principal name (via the principal/name mapper, `polaris.oidc.principal-mapper.name-claim-path`) and the role (via the roles mapper, `quarkus.oidc.roles.role-claim-path`). 
-- **OPA** – a single simple policy: allow everything if the critera matches. It also prints some information, so you can test policies by changing the condition and see if it works.
+- **OPA** – a single simple policy: allow everything if the criteria matches. It also prints some information, so you can test policies by changing the condition and see if it works.
 
 `src/main.py` fetches a token, creates a catalog in Polaris, then uses PyIceberg to create a namespace and table, inserts rows and reads them back.
 
